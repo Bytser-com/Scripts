@@ -6,6 +6,9 @@
 # zero hassle ("without thinking").
 # ==============================================================================
 
+# Ensure standard administration directories are always in PATH on Debian/Ubuntu CLI
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
 STATE_FILE="/run/nat_share.state"
 PID_FILE="/run/nat_share_dnsmasq.pid"
 LEASE_FILE="/run/nat_share_dnsmasq.leases"
@@ -1060,8 +1063,11 @@ show_status() {
         local log_lines=""
         if [ -r /var/log/syslog ]; then
             log_lines=$(grep -E "DHCPACK\(${STATE_LAN_DEV}\)" /var/log/syslog 2>/dev/null | tail -n 100)
-        elif command -v journalctl >/dev/null 2>&1; then
-            log_lines=$(journalctl -t dnsmasq-dhcp -n 100 --no-pager 2>/dev/null | grep -E "DHCPACK\(${STATE_LAN_DEV}\)")
+        elif [ -r /var/log/daemon.log ]; then
+            log_lines=$(grep -E "DHCPACK\(${STATE_LAN_DEV}\)" /var/log/daemon.log 2>/dev/null | tail -n 100)
+        fi
+        if [ -z "$log_lines" ] && command -v journalctl >/dev/null 2>&1; then
+            log_lines=$(journalctl -t dnsmasq -t dnsmasq-dhcp -u dnsmasq -n 100 --no-pager 2>/dev/null | grep -E "DHCPACK\(${STATE_LAN_DEV}\)")
         fi
         if [ -n "$log_lines" ]; then
             while read -r line; do
@@ -1195,17 +1201,22 @@ stop_nat() {
     local IS_BR="${STATE_IS_BRIDGE:-0}"
     local DHCP_P="${STATE_DHCP_PID:-}"
     local PREV_FWD="${STATE_PREV_IP_FORWARD:-0}"
+    local STOPPED_SYS_DNS="${STATE_STOPPED_SYSTEM_DNSMASQ:-0}"
 
     # 1. Stop dnsmasq DHCP server
     echo -n "  - Stopping DHCP server... "
     if [ -n "$DHCP_P" ] && kill -0 "$DHCP_P" 2>/dev/null; then
         kill "$DHCP_P" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "$DHCP_P" 2>/dev/null || true
     fi
     if [ -f "$PID_FILE" ]; then
         local pid
         pid=$(cat "$PID_FILE" 2>/dev/null)
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
+            sleep 0.2
+            kill -9 "$pid" 2>/dev/null || true
         fi
         rm -f "$PID_FILE"
     fi
@@ -1285,7 +1296,14 @@ stop_nat() {
     fi
     echo -e "${GREEN}[DONE]${RESET}"
 
-    # 6. Remove state file
+    # 6. Restore system dnsmasq service if it was paused
+    if [ "$STOPPED_SYS_DNS" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+        echo -n "  - Restoring system dnsmasq service... "
+        systemctl start dnsmasq 2>/dev/null || true
+        echo -e "${GREEN}[DONE]${RESET}"
+    fi
+
+    # 7. Remove state file
     rm -f "$STATE_FILE"
 
     echo ""
@@ -1784,18 +1802,70 @@ start_nat() {
 
     # 6. DHCP Server (dnsmasq)
     DHCP_PID=""
+    STOPPED_SYS_DNSMASQ=0
     if [ "$USE_DHCP" = true ]; then
+        local dnsmasq_bin=""
         if command -v dnsmasq >/dev/null 2>&1; then
+            dnsmasq_bin="$(command -v dnsmasq)"
+        elif [ -x /usr/sbin/dnsmasq ]; then
+            dnsmasq_bin="/usr/sbin/dnsmasq"
+        elif [ -x /sbin/dnsmasq ]; then
+            dnsmasq_bin="/sbin/dnsmasq"
+        fi
+
+        # If not installed on Debian/Ubuntu CLI, auto-install dnsmasq-base or dnsmasq
+        if [ -z "$dnsmasq_bin" ]; then
+            if command -v apt-get >/dev/null 2>&1; then
+                echo -n "  [6/6] 'dnsmasq' not found. Installing package via apt-get... "
+                export DEBIAN_FRONTEND=noninteractive
+                if (apt-get update -qq >/dev/null 2>&1 && (apt-get install -y --no-install-recommends dnsmasq-base >/dev/null 2>&1 || apt-get install -y dnsmasq >/dev/null 2>&1)); then
+                    if command -v dnsmasq >/dev/null 2>&1; then
+                        dnsmasq_bin="$(command -v dnsmasq)"
+                    elif [ -x /usr/sbin/dnsmasq ]; then
+                        dnsmasq_bin="/usr/sbin/dnsmasq"
+                    fi
+                    echo -e "${GREEN}[INSTALLED]${RESET}"
+                else
+                    echo -e "${YELLOW}[FAILED TO INSTALL]${RESET}"
+                fi
+            fi
+        fi
+
+        if [ -n "$dnsmasq_bin" ] && [ -x "$dnsmasq_bin" ]; then
             echo -n "  [6/6] Launching DHCP service (dnsmasq)... "
 
-            UPSTREAM_DNS_RAW=$(resolvectl dns "$UPSTREAM_IF" 2>/dev/null | awk -F':' '{print $2}' || true)
-            DNS_SERVERS="1.1.1.1,8.8.8.8"
-            for d in $UPSTREAM_DNS_RAW; do
-                if [[ "$d" =~ ^[0-9.]+$ ]]; then
-                    DNS_SERVERS="$d,$DNS_SERVERS"
+            # If system-wide dnsmasq is active (common on Debian), pause it to avoid port 53 / socket conflicts
+            if command -v systemctl >/dev/null 2>&1; then
+                if systemctl is-active --quiet dnsmasq 2>/dev/null; then
+                    systemctl stop dnsmasq 2>/dev/null || true
+                    STOPPED_SYS_DNSMASQ=1
+                fi
+            fi
+
+            # Gather upstream DNS: resolvectl, resolv.conf, and fallback public DNS
+            local upstream_dns_raw
+            upstream_dns_raw=$(resolvectl dns "$UPSTREAM_IF" 2>/dev/null | awk -F':' '{print $2}' || true)
+            DNS_SERVERS=""
+            for d in $upstream_dns_raw; do
+                if [[ "$d" =~ ^[0-9.]+$ ]] && [[ ! "$d" =~ ^127\. ]]; then
+                    DNS_SERVERS="${DNS_SERVERS:+$DNS_SERVERS,}$d"
                 fi
             done
+            if [ -r /etc/resolv.conf ]; then
+                while read -r _ ns; do
+                    if [[ "$ns" =~ ^[0-9.]+$ ]] && [[ ! "$ns" =~ ^127\. ]]; then
+                        DNS_SERVERS="${DNS_SERVERS:+$DNS_SERVERS,}$ns"
+                    fi
+                done < <(grep -E '^\s*nameserver\s+' /etc/resolv.conf 2>/dev/null)
+            fi
+            for fb in 1.1.1.1 8.8.8.8; do
+                if [[ ",$DNS_SERVERS," != *",$fb,"* ]]; then
+                    DNS_SERVERS="${DNS_SERVERS:+$DNS_SERVERS,}$fb"
+                fi
+            done
+            DNS_SERVERS="${DNS_SERVERS:-1.1.1.1,8.8.8.8}"
 
+            mkdir -p "$(dirname "$LEASE_FILE")" "$(dirname "$PID_FILE")"
             touch "$LEASE_FILE" && chmod 666 "$LEASE_FILE"
             # Prune any stale leases that do not belong to the selected LAN subnet
             if [ -s "$LEASE_FILE" ]; then
@@ -1813,11 +1883,21 @@ start_nat() {
             local dhcp_netmask
             dhcp_netmask=$(int_to_ip "$(( (0xFFFFFFFF << (32 - LAN_PREFIX)) & 0xFFFFFFFF ))")
 
-            if ! dnsmasq \
+            # Determine bind mode: prefer --bind-dynamic on Linux (resilient to carrier/unplugged cables)
+            local bind_flag="--bind-dynamic"
+            if ! "$dnsmasq_bin" --help 2>&1 | grep -q -- '--bind-dynamic'; then
+                bind_flag="--bind-interfaces"
+            fi
+
+            local dhcp_err=""
+            local launched=0
+
+            # Attempt 1: Full DNS + DHCP using bind_flag
+            dhcp_err=$("$dnsmasq_bin" \
                 --conf-file=/dev/null \
                 --no-hosts \
                 --user=root \
-                --bind-interfaces \
+                "$bind_flag" \
                 --interface="$LAN_DEV" \
                 --except-interface=lo \
                 --listen-address="$LAN_IP" \
@@ -1825,10 +1905,55 @@ start_nat() {
                 --dhcp-option=3,"$LAN_IP" \
                 --dhcp-option=6,"$DNS_SERVERS" \
                 --dhcp-leasefile="$LEASE_FILE" \
-                --pid-file="$PID_FILE" >/dev/null 2>&1; then
-                
-                # Fallback to port=0 (DHCP only mode)
-                dnsmasq \
+                --pid-file="$PID_FILE" 2>&1) || true
+
+            for _ in {1..10}; do
+                if [ -f "$PID_FILE" ] && [ -s "$PID_FILE" ]; then
+                    local p_check
+                    p_check=$(cat "$PID_FILE" 2>/dev/null)
+                    if [ -n "$p_check" ] && kill -0 "$p_check" 2>/dev/null; then
+                        launched=1
+                        break
+                    fi
+                fi
+                sleep 0.1
+            done
+
+            # Attempt 2: If attempt 1 failed (e.g. port 53 in use by system resolver), try port=0 (DHCP only)
+            if [ "$launched" -eq 0 ]; then
+                rm -f "$PID_FILE"
+                dhcp_err=$("$dnsmasq_bin" \
+                    --conf-file=/dev/null \
+                    --port=0 \
+                    --user=root \
+                    --no-hosts \
+                    "$bind_flag" \
+                    --interface="$LAN_DEV" \
+                    --except-interface=lo \
+                    --listen-address="$LAN_IP" \
+                    --dhcp-range="$DHCP_START,$DHCP_END,$dhcp_netmask,12h" \
+                    --dhcp-option=3,"$LAN_IP" \
+                    --dhcp-option=6,"$DNS_SERVERS" \
+                    --dhcp-leasefile="$LEASE_FILE" \
+                    --pid-file="$PID_FILE" 2>&1) || true
+
+                for _ in {1..10}; do
+                    if [ -f "$PID_FILE" ] && [ -s "$PID_FILE" ]; then
+                        local p_check
+                        p_check=$(cat "$PID_FILE" 2>/dev/null)
+                        if [ -n "$p_check" ] && kill -0 "$p_check" 2>/dev/null; then
+                            launched=1
+                            break
+                        fi
+                    fi
+                    sleep 0.1
+                done
+            fi
+
+            # Attempt 3: If still not launched and bind_flag was --bind-dynamic, try --bind-interfaces
+            if [ "$launched" -eq 0 ] && [ "$bind_flag" = "--bind-dynamic" ]; then
+                rm -f "$PID_FILE"
+                dhcp_err=$("$dnsmasq_bin" \
                     --conf-file=/dev/null \
                     --port=0 \
                     --user=root \
@@ -1841,17 +1966,63 @@ start_nat() {
                     --dhcp-option=3,"$LAN_IP" \
                     --dhcp-option=6,"$DNS_SERVERS" \
                     --dhcp-leasefile="$LEASE_FILE" \
-                    --pid-file="$PID_FILE" >/dev/null 2>&1 || true
+                    --pid-file="$PID_FILE" 2>&1) || true
+
+                for _ in {1..10}; do
+                    if [ -f "$PID_FILE" ] && [ -s "$PID_FILE" ]; then
+                        local p_check
+                        p_check=$(cat "$PID_FILE" 2>/dev/null)
+                        if [ -n "$p_check" ] && kill -0 "$p_check" 2>/dev/null; then
+                            launched=1
+                            break
+                        fi
+                    fi
+                    sleep 0.1
+                done
             fi
 
-            if [ -f "$PID_FILE" ]; then
+            # Attempt 4: If still not launched, try without explicit --listen-address
+            if [ "$launched" -eq 0 ]; then
+                rm -f "$PID_FILE"
+                dhcp_err=$("$dnsmasq_bin" \
+                    --conf-file=/dev/null \
+                    --port=0 \
+                    --user=root \
+                    --no-hosts \
+                    "$bind_flag" \
+                    --interface="$LAN_DEV" \
+                    --except-interface=lo \
+                    --dhcp-range="$DHCP_START,$DHCP_END,$dhcp_netmask,12h" \
+                    --dhcp-option=3,"$LAN_IP" \
+                    --dhcp-option=6,"$DNS_SERVERS" \
+                    --dhcp-leasefile="$LEASE_FILE" \
+                    --pid-file="$PID_FILE" 2>&1) || true
+
+                for _ in {1..10}; do
+                    if [ -f "$PID_FILE" ] && [ -s "$PID_FILE" ]; then
+                        local p_check
+                        p_check=$(cat "$PID_FILE" 2>/dev/null)
+                        if [ -n "$p_check" ] && kill -0 "$p_check" 2>/dev/null; then
+                            launched=1
+                            break
+                        fi
+                    fi
+                    sleep 0.1
+                done
+            fi
+
+            if [ "$launched" -eq 1 ]; then
                 DHCP_PID=$(cat "$PID_FILE" 2>/dev/null)
                 echo -e "${GREEN}[DONE]${RESET} (PID: $DHCP_PID)"
             else
                 echo -e "${YELLOW}[FAILED] (Clients will require static IP)${RESET}"
+                if [ -n "$dhcp_err" ]; then
+                    echo -e "      ${RED}Error: ${dhcp_err}${RESET}"
+                fi
             fi
         else
             echo -e "  [6/6] ${YELLOW}Warning: 'dnsmasq' not installed. Clients must use static IP.${RESET}"
+            echo -e "        ${DIM}(Install dnsmasq on Debian/Ubuntu with: sudo apt install dnsmasq-base)${RESET}"
         fi
     else
         echo -e "  [6/6] DHCP server disabled."
@@ -1871,6 +2042,7 @@ STATE_DHCP_START="$DHCP_START"
 STATE_DHCP_END="$DHCP_END"
 STATE_PREV_IP_FORWARD="$PREV_IP_FORWARD"
 STATE_PORT_FORWARDS="$PORT_FORWARDS_SERIALIZED"
+STATE_STOPPED_SYSTEM_DNSMASQ="$STOPPED_SYS_DNSMASQ"
 EOF
 
     # Brief pause before showing clean dashboard
